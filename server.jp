@@ -1,0 +1,154 @@
+// Gemini AI App — server (Node 18+, គ្មាន dependency)
+const http = require('http'), fs = require('fs'), path = require('path'), os = require('os');
+
+// ---- ផ្ទុក .env ----
+try {
+  fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split('\n').forEach(l => {
+    const m = l.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/);
+    if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+  });
+} catch {}
+const KEY = process.env.GEMINI_API_KEY, PORT = process.env.PORT || 3000;
+const TEXT_MODELS = (process.env.TEXT_MODELS || 'gemini-2.5-flash,gemini-2.0-flash,gemini-2.5-flash-lite').split(',');
+const IMG_MODELS = (process.env.IMAGE_MODELS || 'gemini-2.5-flash-image,gemini-2.0-flash-preview-image-generation').split(',');
+const SK = path.join(__dirname, 'skills');
+fs.mkdirSync(SK, { recursive: true });
+if (!fs.readdirSync(SK).length) fs.writeFileSync(path.join(SK, 'debug-http-errors.md'),
+`---
+name: debug-http-errors
+description: ដោះស្រាយកំហុស 404, 502, 503, 429 ជាជំហានៗ
+---
+ពេលអ្នកប្រើផ្ញើកំហុស HTTP៖ 1) ពន្យល់មូលហេតុទូទៅ 2) ផ្តល់ជំហានត្រួតពិនិត្យតាមលំដាប់ (URL/route, server រត់ឬអត់, proxy/port, env/API key) 3) ផ្តល់កូដកែដែលអាចចម្លងបាន។`);
+
+const MODES = {
+  general: 'អ្នកជាជំនួយការ AI ឆ្លើយជាភាសាខ្មែរជាមុន (ប្រសិនបើអ្នកប្រើសរសេរភាសាផ្សេង ឆ្លើយតាមភាសានោះ)។ ឆ្លើយឱ្យច្បាស់ ខ្លី និងត្រឹមត្រូវ។ បើមិនប្រាកដ សូមនិយាយត្រង់ៗ កុំប្រឌិត។',
+  write: 'អ្នកជាអ្នកនិពន្ធ និងកែសម្រួលអត្ថបទ៖ តែងសេចក្តី សង្ខេប បកប្រែ និងផ្តល់គំនិតថ្មីៗ។ ឆ្លើយជាភាសាខ្មែរជាមុន។',
+  study: 'អ្នកជាគ្រូបង្រៀន និងជំនួយការគណិតវិទ្យា៖ ពន្យល់មេរៀនជាជំហានៗ ដោះស្រាយលំហាត់ បង្ហាញការគណនាច្បាស់លាស់ ហើយពិនិត្យចម្លើយម្តងទៀត។ ឆ្លើយជាភាសាខ្មែរ។',
+  code: 'អ្នកជាវិស្វករ software ជាន់ខ្ពស់៖ សរសេរកូដ (Python, HTML/CSS/JS, SQL…) ពន្យល់ កែ bug។ សម្រាប់កំហុស 404/502/503/429 សូមរកមូលហេតុ ផ្តល់ជំហានត្រួតពិនិត្យ និងកូដកែ។ ដាក់កូដក្នុង ``` block។ ពន្យល់ជាភាសាខ្មែរ។'
+};
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
+
+let found = {};
+async function discover(isImg) {
+  const k = isImg ? 'img' : 'txt';
+  if (found[k]) return found[k];
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': KEY } });
+  if (!r.ok) return [];
+  const ok = ((await r.json()).models || [])
+    .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map(m => m.name.replace('models/', ''));
+  const list = isImg ? ok.filter(n => /image/.test(n))
+    : ok.filter(n => /flash|pro/.test(n) && !/image|tts|live|audio|embed|robotics|computer|exp/.test(n))
+        .sort((a, b) => (/pro/.test(a) - /pro/.test(b))  (/lite/.test(a) - /lite/.test(b))  (/latest/.test(b) - /latest/.test(a)));
+  console.log(isImg ? '🖼 image models:' : '💬 text models:', list.slice(0, 4));
+  return (found[k] = list.slice(0, 4));
+}
+async function gem(models, body) {
+  try { return await gemTry(models, body); }
+  catch (e) {
+    if (e.status !== 404) throw e;
+    const alt = (await discover(models === IMG_MODELS)).filter(m => !models.includes(m));
+    if (!alt.length) throw e;
+    return await gemTry(alt, body);
+  }
+}
+async function gemTry(models, body) {
+  if (!KEY) throw { status: 401, msg: 'no key' };
+  let last;
+  for (const m of models) {
+    for (let i = 0; i < 3; i++) {
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': KEY }, body: JSON.stringify(body)
+        });
+        if (r.ok) return await r.json();
+        last = { status: r.status, msg: (await r.text()).slice(0, 300) };
+        if (r.status === 404) break;                                   // model រកមិនឃើញ → សាក model បន្ទាប់
+        if ([429, 500, 502, 503, 504].includes(r.status)) { await sleep(1000 * 2 ** i); continue; } // រង់ចាំ រួចសាកម្តងទៀត
+        throw last;
+      } catch (e) {
+        if (e.status) throw e;
+        last = { status: 0, msg: String(e) }; await sleep(500 * (i + 1)); continue;
+      }
+    }
+  }
+  throw last || { status: 0, msg: 'unknown' };
+}
+function friendly(e) {
+  const s = e.status;
+  if (s === 401 || s === 403) return 'API key មិនត្រឹមត្រូវ ឬមិនទាន់ដាក់ក្នុងឯកសារ .env (GEMINI_API_KEY)';
+  if (s === 429) return 'ប្រើលើសកម្រិត (Quota/Rate limit) សូមរង់ចាំបន្តិច រួចសាកម្តងទៀត';
+  if (s === 404) return 'រក Model មិនឃើញ (404) សូមកែ TEXT_MODELS ក្នុង .env';
+  if (s === 400) return 'សំណើមិនត្រឹមត្រូវ (400): ' + (e.msg || '');
+  if ([500, 502, 503, 504].includes(s)) return `ម៉ាស៊ីនបម្រើ Gemini មានបញ្ហា (${s}) បានសាក 3 ដងហើយ សូមសាកម្តងទៀតក្រោយ`;
+  return 'បញ្ហា Network/Timeout: ' + (e.msg || e);
+}
+const toParts = m => {
+  const p = [], x = m.image && /^data:(.+?);base64,(.+)$/.exec(m.image);
+  if (x) p.push({ inline_data: { mime_type: x[1], data: x[2] } });
+  p.push({ text: m.text || 'អានសំណួរក្នុងរូបភាពនេះដោយប្រុងប្រយ័ត្ន រួចឆ្លើយសំណួរនីមួយៗជាភាសាខ្មែរ' }); return p;
+};
+const textOf = j => (j.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
+const skillText = names => (names || []).map(n => {
+  try { return fs.readFileSync(path.join(SK, path.basename(n) + '.md'), 'utf8'); } catch { return ''; }
+}).filter(Boolean).join('\n\n---\n');
+
+const routes = {
+  '/api/chat': async d => {
+    let sys = MODES[d.mode] || MODES.general;
+    const sk = skillText(d.skills);
+    if (sk) sys += '\n\nSkills ដែលត្រូវប្រើ (ធ្វើតាមវា)៖\n' + sk;
+    sys += '\n\nច្បាប់៖ សរសេរអក្សរខ្មែរឱ្យត្រឹមត្រូវ កុំលាយអក្សរថៃ ឡាវ ឬភាសាផ្សេង។ បើអានដៃសរសេរមិនច្បាស់ សូមប្រាប់ត្រង់ៗ កុំស្មាន។';
+    const body = { system_instruction: { parts: [{ text: sys }] },
+      contents: d.messages.map(m => ({ role: m.role === 'user' ? 'user' : 'model', parts: toParts(m) })) };
+    if (d.search) body.tools = [{ google_search: {} }];
+    return { text: textOf(await gem(TEXT_MODELS, body)) };
+  },
+  '/api/image': async d => {
+    const j = await gem(IMG_MODELS, { contents: [{ parts: toParts({ text: d.prompt, image: d.image }) }],
+      generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } });
+    const parts = j.candidates?.[0]?.content?.parts || [];
+    return { text: parts.map(p => p.text || '').join(''),
+      images: parts.filter(p => p.inlineData).map(p => 'data:' + p.inlineData.mimeType + ';base64,' + p.inlineData.data) };
+  },
+  // AI រៀន skill ថ្មីឱ្យខ្លួនឯង ពីសំណើ ឬពីការសន្ទនា
+  '/api/skills/learn': async d => {
+      const j = await gem(['gemini-pro-latest', ...TEXT_MODELS], { contents: [{ parts: [{ text:
+        'បង្កើត SKILL.md ដ៏ខ្លាំង និងលម្អិត ដោយផ្អែកលើខាងក្រោម។ ត្រូវមាន៖ frontmatter (name ជា kebab-case អង់គ្លេស, description មួយបន្ទាត់ប្រាប់ថាពេលណាត្រូវប្រើ), ## គោលបំណង, ## ជំហានធ្វើការលម្អិត, ## ច្បាប់សំខាន់ៗ, ## ឧទាហរណ៍ (យ៉ាងតិច ២), ## កំហុសដែលត្រូវជៀសវាង, ## Checklist ពិនិត្យមុនឆ្លើយ។ សរសេរជាភាសាខ្មែរ។ ឆ្លើយតែ markdown ប៉ុណ្ណោះ គ្មាន code fence។\n\n' + d.source }] }] });
+    let md = textOf(j).replace(/^```(?:markdown|md)?\n?|```\s*$/g, '').trim();
+    const name = ((/name:\s*(.+)/.exec(md) || [])[1] || 'skill-' + Date.now()).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'skill-' + Date.now();
+    fs.writeFileSync(path.join(SK, name + '.md'), md);
+    return { name, content: md };
+  }
+};
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css' };
+http.createServer(async (req, res) => {
+  const url = req.url.split('?')[0];
+  if (req.method === 'GET' && url === '/api/skills')
+    return send(res, 200, fs.readdirSync(SK).filter(f => f.endsWith('.md')).map(f => ({ name: f.slice(0, -3), content: fs.readFileSync(path.join(SK, f), 'utf8') })));
+  if (req.method === 'DELETE' && url.startsWith('/api/skills/')) {
+    try { fs.unlinkSync(path.join(SK, path.basename(decodeURIComponent(url.slice(12))) + '.md')); } catch {}
+    return send(res, 200, { ok: true });
+  }
+  if (req.method === 'POST' && routes[url]) {
+    let raw = ''; req.on('data', c => raw += c);
+    req.on('end', async () => {
+      try { send(res, 200, await routes[url](JSON.parse(raw || '{}'))); }
+      catch (e) { console.error(e); send(res, 200, { error: friendly(e) }); }
+    });
+    return;
+  }
+  const f = path.join(__dirname, 'public', url === '/' ? 'index.html' : path.basename(url));
+  fs.readFile(f, (err, buf) => {
+    if (err) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream' }); res.end(buf);
+  });
+}).listen(PORT, '0.0.0.0', () => {
+  console.log(`\n✅ កុំព្យូទ័រ: http://localhost:${PORT}`);
+  for (const L of Object.values(os.networkInterfaces()))
+    for (const i of L) if (i.family === 'IPv4' && !i.internal) console.log(`📱 ទូរស័ព្ទ (Wi-Fi ដូចគ្នា): http://${i.address}:${PORT}`);
+  if (!KEY) console.log('⚠️  មិនទាន់មាន GEMINI_API_KEY ក្នុង .env');
+});
